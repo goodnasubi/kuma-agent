@@ -164,7 +164,8 @@ def test_chat_stream_endpoint_sends_tokens_before_done(stream_server: str):
         stream_server + "/api/chat/stream", {"message": "こんにちは"})
     assert status == 200
     assert content_type == "text/event-stream"
-    # 差分イベントが完了イベントより前に届く（全文完成前に表示できる）
+    # 差分イベントが完了イベントより前に届く（画面は完了イベントを
+    # 待たずに表示を始められる）
     token_at = body.index("event: token")
     done_at = body.index("event: done")
     assert token_at < done_at
@@ -181,6 +182,37 @@ def test_chat_stream_endpoint_sends_tokens_before_done(stream_server: str):
     # 計測（段0）も完了イベントに載る
     assert done["timing"]["first_token_ms"] is not None
     assert done["timing"]["total_ms"] >= done["timing"]["first_token_ms"]
+
+
+class _FailingModel:
+    def chat(self, system_prompt, messages, tools):
+        raise RuntimeError("モデルが落ちた")
+
+
+@pytest.fixture()
+def failing_server(tmp_path: Path):
+    session = Session(Config(data_dir=tmp_path), _FailingModel())
+    httpd = build_server(session, host="127.0.0.1", port=0)
+    thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+    thread.start()
+    try:
+        yield f"http://127.0.0.1:{httpd.server_address[1]}"
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+        thread.join(timeout=5)
+
+
+def test_chat_stream_endpoint_sends_error_event(failing_server: str):
+    # 生成の失敗は error イベントで届き、done は来ない（画面は
+    # 生成が始まった後の失敗として扱い、同じ発話を送り直さない）
+    status, content_type, body = _post_raw(
+        failing_server + "/api/chat/stream", {"message": "やあ"})
+    assert status == 200
+    assert content_type == "text/event-stream"
+    assert "event: error" in body
+    assert "応答の生成に失敗しました" in body
+    assert "event: done" not in body
 
 
 def test_chat_stream_endpoint_fallback_model_still_streams(server: str):

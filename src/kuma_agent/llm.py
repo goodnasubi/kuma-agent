@@ -700,6 +700,7 @@ class GeminiClient:
         text_parts: list[str] = []
         calls: list[dict] = []
         usage: Usage | None = None
+        part_count = 0
         url = f"/v1beta/models/{self.model}:streamGenerateContent"
         with self._client.stream("POST", url, params={"alt": "sse"},
                                  json=payload) as resp:
@@ -714,13 +715,15 @@ class GeminiClient:
                     continue
                 parts = (candidates[0].get("content") or {}).get("parts", [])
                 for part in parts:
+                    index = part_count  # 非ストリーミング時と同じ通し番号
+                    part_count += 1
                     if "text" in part:
                         if part["text"]:
                             text_parts.append(part["text"])
                             on_text(part["text"])
                     elif "functionCall" in part:
                         fc = part["functionCall"]
-                        calls.append({"id": f"gemini-{len(calls)}",
+                        calls.append({"id": f"gemini-{index}",
                                       "name": fc.get("name", ""),
                                       "args": fc.get("args", {})})
         return Message("assistant", "".join(text_parts),

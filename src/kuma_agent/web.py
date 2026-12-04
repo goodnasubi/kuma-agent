@@ -1268,8 +1268,11 @@ function setMsgText(div, text) {
 // ストリーミング経路（/api/chat/stream）へ送り、差分で吹き出しを
 // 伸ばしながら完了 payload を受け取る。SSE のイベントは
 // token（テキスト差分）→ done（従来と同じ payload）の順で届く。
-// 失敗・切断・error イベントのときは例外にして、呼び出し側が
-// 従来経路へフォールバックできるようにする
+// 失敗時は例外にする。生成が始まった後の失敗（error イベント・
+// 切断）では、例外に mayHaveRun を付ける: サーバー側では発話の
+// 記録や道具の実行が済んでいる可能性があるため、呼び出し側は
+// 同じ発話を送り直してはいけない（冪等でない道具の二重実行を
+// 避ける。Session 側の「道具の自動再試行はしない」方針と同じ）
 async function fetchChatStream(body, replyDiv) {
   const res = await fetch('/api/chat/stream', {
     method: 'POST',
@@ -1277,6 +1280,8 @@ async function fetchChatStream(body, replyDiv) {
     body: JSON.stringify(body),
   });
   if (!res.ok || !res.body || !res.body.getReader) {
+    // ここで失敗するのはリクエスト検証など生成より前の段階だけ
+    // なので、生成は始まっていない
     throw new Error('stream unavailable');
   }
   const reader = res.body.getReader();
@@ -1314,29 +1319,45 @@ async function fetchChatStream(body, replyDiv) {
     }
   }
   if (buf.trim()) handleEvent(buf);
-  if (errorMsg) throw new Error(errorMsg);
-  if (!doneData) throw new Error('stream ended without done');
+  if (errorMsg || !doneData) {
+    const err = new Error(errorMsg || 'stream ended without done');
+    err.mayHaveRun = true;  // 生成が始まった後の失敗（送り直し禁止）
+    throw err;
+  }
   return doneData;
 }
 
-// チャット送信の共通処理: まずストリーミング経路で送り、失敗
-// したら従来経路（/api/chat）で全文を取り直す。吹き出しは最初に
-// 空で出し、差分で伸ばし、最後は完了 payload の本文で確定させる
+// チャット送信の共通処理: まずストリーミング経路で送る。生成より
+// 前で失敗した場合だけ、従来経路（/api/chat）で全文を取り直す
+// （生成が始まった後の失敗で送り直すと、発話の二重記録や冪等で
+// ない道具の二重実行になりうるため、その場合は送り直さずエラー
+// を吹き出しに表示する）。吹き出しは最初に空で出し、差分で伸ばし、
+// 最後は完了 payload の本文で確定させる
 async function sendChatTurn(body, userDiv) {
   const replyDiv = addMsg('assistant', '');
   let data = null;
+  let streamError = null;
   try {
     data = await fetchChatStream(body, replyDiv);
   } catch (e) {
-    data = null;  // 従来経路へフォールバックする
+    streamError = e;
+  }
+  if (!data && streamError && streamError.mayHaveRun) {
+    setMsgText(replyDiv, 'エラー: ' + streamError.message);
+    return;
   }
   if (!data) {
-    const res = await fetch('/api/chat', {
-      method: 'POST',
-      headers: {'Content-Type': 'application/json'},
-      body: JSON.stringify(body),
-    });
-    data = await res.json();
+    try {
+      const res = await fetch('/api/chat', {
+        method: 'POST',
+        headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify(body),
+      });
+      data = await res.json();
+    } catch (e) {
+      setMsgText(replyDiv, '通信に失敗しました');
+      return;
+    }
     if (data.reply === undefined && data.error) {
       setMsgText(replyDiv, 'エラー: ' + data.error);
       return;
@@ -5750,7 +5771,12 @@ def make_handler(tenants: TenantStore, page: str, auth: AuthGate,
             self.send_header("Cache-Control", "no-cache")
             self.end_headers()
 
+            alive = True
+
             def send_event(event: str, obj: dict) -> bool:
+                nonlocal alive
+                if not alive:
+                    return False
                 try:
                     body = (f"event: {event}\n"
                             f"data: {json.dumps(obj, ensure_ascii=False)}\n\n")
@@ -5758,7 +5784,8 @@ def make_handler(tenants: TenantStore, page: str, auth: AuthGate,
                     self.wfile.flush()
                     return True
                 except (BrokenPipeError, ConnectionResetError, OSError):
-                    return False  # 切断されたら送るのをやめる
+                    alive = False  # 切断されたら以後は送らない
+                    return False
 
             previous_on_token = session.on_token
             session.on_token = lambda delta: send_event("token",

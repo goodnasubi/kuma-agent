@@ -234,6 +234,22 @@ def test_gemini_stream_function_call():
                                  "args": {"x": 1}}]
 
 
+def test_gemini_stream_tool_id_uses_part_index():
+    # テキスト part の後に来る functionCall の id は、非ストリーミング
+    # 時と同じく part の通し番号（gemini-1）になる
+    def handler(request: httpx.Request) -> httpx.Response:
+        return _sse_response([
+            {"candidates": [{"content": {"parts": [
+                {"text": "調べます"},
+                {"functionCall": {"name": "now", "args": {}}}]}}]},
+        ], done=False)
+
+    client = GeminiClient("test-key", transport=httpx.MockTransport(handler))
+    reply = client.chat_stream("sys", [Message("user", "今何時？")], [],
+                               lambda d: None)
+    assert reply.tool_calls == [{"id": "gemini-1", "name": "now", "args": {}}]
+
+
 # ---------------------------------------------------------------- fallback
 
 class _PlainModel:
