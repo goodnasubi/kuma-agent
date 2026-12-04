@@ -249,12 +249,30 @@ def test_session_cli_brain_gets_transcript_in_prompt(
 _GEMINI_OK = {"candidates": [{"content": {"parts": [{"text": "ok"}]}}]}
 
 
+def _gemini_sse_transport(body: dict, seen: dict) -> httpx.MockTransport:
+    """Session のストリーミング経路にも応じられる Gemini の疑似通信。
+
+    streamGenerateContent へは SSE 形式で、それ以外（通常の
+    generateContent）へは JSON で、同じ内容を返す。
+    """
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen["url"] = str(request.url)
+        seen["payload"] = json.loads(request.content)
+        if "streamGenerateContent" in str(request.url):
+            data = "data: " + json.dumps(body, ensure_ascii=False) + "\n\n"
+            return httpx.Response(
+                200, content=data.encode("utf-8"),
+                headers={"content-type": "text/event-stream"})
+        return httpx.Response(200, json=body)
+    return httpx.MockTransport(handler)
+
+
 def test_session_gemini_client_skips_transcription(
         tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     calls = _stub_transcribe(monkeypatch)
     seen: dict = {}
     client = GeminiClient(
-        "k", transport=_transport(_GEMINI_OK, seen))
+        "k", transport=_gemini_sse_transport(_GEMINI_OK, seen))
     # プロバイダ指定は gemini でなくても、頭脳が Gemini なら
     # 音声データ自体を渡し、文字起こしは呼ばれない
     session = Session(Config(data_dir=tmp_path, provider="claude"), client)

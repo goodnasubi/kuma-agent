@@ -119,6 +119,82 @@ def test_chat_endpoint_replies_with_fake_model(server: str):
     assert data == {"reply": "返答: こんにちは", "user_rid": 0, "rid": 1}
 
 
+class _StreamEchoModel:
+    """chat_stream で差分を複数回に分けて返す偽モデル。"""
+
+    def chat(self, system_prompt, messages, tools):
+        return Message("assistant", f"返答: {messages[-1].content}")
+
+    def chat_stream(self, system_prompt, messages, tools, on_text):
+        text = f"返答: {messages[-1].content}"
+        mid = max(1, len(text) // 2)
+        on_text(text[:mid])
+        on_text(text[mid:])
+        return Message("assistant", text)
+
+
+@pytest.fixture()
+def stream_server(tmp_path: Path):
+    session = Session(Config(data_dir=tmp_path), _StreamEchoModel())
+    httpd = build_server(session, host="127.0.0.1", port=0)
+    thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+    thread.start()
+    try:
+        yield f"http://127.0.0.1:{httpd.server_address[1]}"
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+        thread.join(timeout=5)
+
+
+def _post_raw(url: str, payload: dict) -> tuple[int, str, str]:
+    req = urllib.request.Request(
+        url,
+        data=json.dumps(payload).encode("utf-8"),
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+    with urllib.request.urlopen(req, timeout=10) as resp:
+        return resp.status, resp.headers.get_content_type(), \
+            resp.read().decode("utf-8")
+
+
+def test_chat_stream_endpoint_sends_tokens_before_done(stream_server: str):
+    status, content_type, body = _post_raw(
+        stream_server + "/api/chat/stream", {"message": "こんにちは"})
+    assert status == 200
+    assert content_type == "text/event-stream"
+    # 差分イベントが完了イベントより前に届く（全文完成前に表示できる）
+    token_at = body.index("event: token")
+    done_at = body.index("event: done")
+    assert token_at < done_at
+    events = [block for block in body.split("\n\n") if block.strip()]
+    tokens = [json.loads(b.split("data: ", 1)[1])["text"]
+              for b in events if b.startswith("event: token")]
+    assert len(tokens) >= 2
+    assert "".join(tokens) == "返答: こんにちは"
+    done = json.loads(events[-1].split("data: ", 1)[1])
+    # 完了イベントは従来経路と同じ payload（rid・user_rid つき）
+    assert done["reply"] == "返答: こんにちは"
+    assert done["user_rid"] == 0
+    assert done["rid"] == 1
+    # 計測（段0）も完了イベントに載る
+    assert done["timing"]["first_token_ms"] is not None
+    assert done["timing"]["total_ms"] >= done["timing"]["first_token_ms"]
+
+
+def test_chat_stream_endpoint_fallback_model_still_streams(server: str):
+    # chat_stream を持たない頭脳でも、全文が token として流れ、
+    # done で確定する（従来動作と同等の結果になる）
+    status, content_type, body = _post_raw(
+        server + "/api/chat/stream", {"message": "やあ"})
+    assert status == 200
+    assert content_type == "text/event-stream"
+    assert "event: token" in body
+    done = json.loads(body.split("\n\n")[-2].split("data: ", 1)[1])
+    assert done["reply"] == "返答: やあ"
+
+
 def test_history_endpoint_returns_conversation(server: str):
     _post_json(server + "/api/chat", {"message": "やあ"})
     status, body = _get(server + "/api/history")
@@ -126,6 +202,16 @@ def test_history_endpoint_returns_conversation(server: str):
     messages = json.loads(body)["messages"]
     assert {"role": "user", "content": "やあ", "rid": 0} in messages
     assert {"role": "assistant", "content": "返答: やあ", "rid": 1} in messages
+
+
+def test_render_page_streaming_js_escapes_newlines():
+    # ページの JS で改行リテラル（\n）が、Python テンプレートの
+    # エスケープ漏れで実改行に化けていないこと（化けると script
+    # 全体が構文エラーになり、画面の送信が動かなくなる）
+    page = render_page("muse")
+    assert "raw.split('\\n')" in page
+    assert "buf.indexOf('\\n\\n')" in page
+    assert "/api/chat/stream" in page
 
 
 def test_page_supports_drag_and_drop():

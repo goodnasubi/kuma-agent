@@ -13,7 +13,7 @@ import json
 import mimetypes
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Protocol
+from typing import Callable, Iterator, Protocol
 
 import httpx
 
@@ -224,6 +224,57 @@ class ChatModel(Protocol):
     def chat(self, system_prompt: str, messages: list[Message], tools: list[dict]) -> Message:
         ...
 
+    def chat_stream(self, system_prompt: str, messages: list[Message],
+                    tools: list[dict],
+                    on_text: Callable[[str], None]) -> Message:
+        """テキスト差分を on_text へ逐次渡しながら応答する（任意）。
+
+        実装は任意で、持たない頭脳は stream_chat が chat へ
+        フォールバックする。on_text へ渡るのはテキスト差分だけで、
+        道具呼び出しは差分には混ぜない。戻り値は chat と同じ
+        Message（全文＋tool_calls＋usage）。
+        """
+        ...
+
+
+def stream_chat(model: ChatModel, system_prompt: str,
+                messages: list[Message], tools: list[dict],
+                on_text: Callable[[str], None]) -> Message:
+    """頭脳をストリーミングで呼び、無ければ全文でフォールバックする。
+
+    chat_stream を持つ頭脳はそちらを使い、テキスト差分を on_text
+    へ逐次渡す。持たない頭脳（CLI 系・テスト用スタブ等）は chat
+    で全文を受け取り、全文を 1 回だけ on_text へ渡す。
+    """
+    chat_stream = getattr(model, "chat_stream", None)
+    if callable(chat_stream):
+        return chat_stream(system_prompt, messages, tools, on_text)
+    reply = model.chat(system_prompt, messages, tools)
+    if reply.content:
+        on_text(reply.content)
+    return reply
+
+
+def _sse_json_events(lines: Iterator[str]) -> Iterator[dict]:
+    """SSE の行から data: の JSON を順に取り出す。
+
+    [DONE] や JSON でない行は読み飛ばす（形式の揺れで会話を
+    落とさないため）。プロバイダごとのイベント解釈は呼び出し側
+    が行う。
+    """
+    for line in lines:
+        if not line.startswith("data:"):
+            continue
+        data = line[len("data:"):].strip()
+        if not data or data == "[DONE]":
+            continue
+        try:
+            parsed = json.loads(data)
+        except json.JSONDecodeError:
+            continue
+        if isinstance(parsed, dict):
+            yield parsed
+
 
 def _http(base_url: str, headers: dict, transport, timeout: float = 300.0) -> httpx.Client:
     return httpx.Client(base_url=base_url, headers=headers, timeout=timeout, transport=transport)
@@ -282,7 +333,8 @@ class MetaModelClient:
             }
         return {"role": msg.role, "content": MetaModelClient._content(msg)}
 
-    def chat(self, system_prompt: str, messages: list[Message], tools: list[dict]) -> Message:
+    def _build_payload(self, system_prompt: str, messages: list[Message],
+                       tools: list[dict]) -> dict:
         payload: dict = {
             "model": self.model,
             "messages": [{"role": "developer", "content": system_prompt}]
@@ -295,21 +347,75 @@ class MetaModelClient:
                     "parameters": t.get("parameters", {"type": "object", "properties": {}})}}
                 for t in tools
             ]
-        resp = self._client.post("/chat/completions", json=payload)
-        resp.raise_for_status()
-        body = resp.json()
-        data = body["choices"][0]["message"]
+        return payload
+
+    @staticmethod
+    def _parse_calls(raw_calls: list) -> list[dict]:
         calls = []
-        for c in data.get("tool_calls") or []:
+        for c in raw_calls:
             fn = c.get("function", {})
             try:
                 args = json.loads(fn.get("arguments") or "{}")
             except json.JSONDecodeError:
                 args = {}
             calls.append({"id": c.get("id", ""), "name": fn.get("name", ""), "args": args})
+        return calls
+
+    def chat(self, system_prompt: str, messages: list[Message], tools: list[dict]) -> Message:
+        payload = self._build_payload(system_prompt, messages, tools)
+        resp = self._client.post("/chat/completions", json=payload)
+        resp.raise_for_status()
+        body = resp.json()
+        data = body["choices"][0]["message"]
         usage = normalize_usage(body.get("usage"), "prompt_tokens",
                                 "completion_tokens", "total_tokens")
         return Message("assistant", data.get("content") or "",
+                       tool_calls=self._parse_calls(data.get("tool_calls") or []),
+                       usage=usage)
+
+    def chat_stream(self, system_prompt: str, messages: list[Message],
+                    tools: list[dict],
+                    on_text: Callable[[str], None]) -> Message:
+        """SSE で差分を受け取り、テキスト差分を on_text へ逐次渡す。
+
+        道具呼び出しは index ごとに断片を組み立て直し、差分には
+        混ぜない。使用量は stream_options.include_usage で最終
+        チャンクから取る（取れなければ None のまま）。
+        """
+        payload = self._build_payload(system_prompt, messages, tools)
+        payload["stream"] = True
+        payload["stream_options"] = {"include_usage": True}
+        text_parts: list[str] = []
+        partial_calls: dict[int, dict] = {}
+        usage: Usage | None = None
+        with self._client.stream("POST", "/chat/completions",
+                                 json=payload) as resp:
+            resp.raise_for_status()
+            for chunk in _sse_json_events(resp.iter_lines()):
+                if chunk.get("usage"):
+                    usage = normalize_usage(chunk["usage"], "prompt_tokens",
+                                            "completion_tokens", "total_tokens")
+                for choice in chunk.get("choices") or []:
+                    delta = choice.get("delta") or {}
+                    content = delta.get("content")
+                    if content:
+                        text_parts.append(content)
+                        on_text(content)
+                    for tc in delta.get("tool_calls") or []:
+                        index = tc.get("index", 0)
+                        entry = partial_calls.setdefault(
+                            index, {"id": "", "type": "function",
+                                    "function": {"name": "", "arguments": ""}})
+                        if tc.get("id"):
+                            entry["id"] = tc["id"]
+                        fn = tc.get("function") or {}
+                        if fn.get("name"):
+                            entry["function"]["name"] += fn["name"]
+                        if fn.get("arguments"):
+                            entry["function"]["arguments"] += fn["arguments"]
+        calls = self._parse_calls(
+            [partial_calls[i] for i in sorted(partial_calls)])
+        return Message("assistant", "".join(text_parts),
                        tool_calls=calls, usage=usage)
 
 
@@ -391,7 +497,8 @@ class AnthropicClient:
         flush_tools()
         return out
 
-    def chat(self, system_prompt: str, messages: list[Message], tools: list[dict]) -> Message:
+    def _build_payload(self, system_prompt: str, messages: list[Message],
+                       tools: list[dict]) -> dict:
         payload: dict = {
             "model": self.model,
             "max_tokens": MAX_TOKENS,
@@ -404,6 +511,10 @@ class AnthropicClient:
                  "input_schema": t.get("parameters", {"type": "object", "properties": {}})}
                 for t in tools
             ]
+        return payload
+
+    def chat(self, system_prompt: str, messages: list[Message], tools: list[dict]) -> Message:
+        payload = self._build_payload(system_prompt, messages, tools)
         resp = self._client.post("/v1/messages", json=payload)
         resp.raise_for_status()
         body = resp.json()
@@ -417,6 +528,68 @@ class AnthropicClient:
         usage = normalize_usage(body.get("usage"), "input_tokens",
                                 "output_tokens", "total_tokens")
         return Message("assistant", text, tool_calls=calls, usage=usage)
+
+    def chat_stream(self, system_prompt: str, messages: list[Message],
+                    tools: list[dict],
+                    on_text: Callable[[str], None]) -> Message:
+        """SSE イベントで差分を受け取り、テキスト差分を逐次渡す。
+
+        text_delta は on_text へ渡し、tool_use の入力 JSON
+        （input_json_delta）はブロックごとに組み立て直す。使用量は
+        message_start（入力）と message_delta（出力）から組み立てる。
+        """
+        payload = self._build_payload(system_prompt, messages, tools)
+        payload["stream"] = True
+        text_parts: list[str] = []
+        blocks: dict[int, dict] = {}
+        usage_raw: dict = {}
+        with self._client.stream("POST", "/v1/messages", json=payload) as resp:
+            resp.raise_for_status()
+            for event in _sse_json_events(resp.iter_lines()):
+                kind = event.get("type")
+                if kind == "message_start":
+                    start_usage = (event.get("message") or {}).get("usage")
+                    if isinstance(start_usage, dict):
+                        usage_raw.update(start_usage)
+                elif kind == "content_block_start":
+                    block = event.get("content_block") or {}
+                    blocks[event.get("index", 0)] = {
+                        "type": block.get("type", ""),
+                        "id": block.get("id", ""),
+                        "name": block.get("name", ""),
+                        "json_text": "",
+                    }
+                elif kind == "content_block_delta":
+                    entry = blocks.setdefault(
+                        event.get("index", 0),
+                        {"type": "", "id": "", "name": "", "json_text": ""})
+                    delta = event.get("delta") or {}
+                    if delta.get("type") == "text_delta":
+                        text = delta.get("text", "")
+                        if text:
+                            text_parts.append(text)
+                            on_text(text)
+                    elif delta.get("type") == "input_json_delta":
+                        entry["json_text"] += delta.get("partial_json", "")
+                elif kind == "message_delta":
+                    delta_usage = event.get("usage")
+                    if isinstance(delta_usage, dict):
+                        usage_raw.update(delta_usage)
+        calls = []
+        for index in sorted(blocks):
+            entry = blocks[index]
+            if entry["type"] != "tool_use":
+                continue
+            try:
+                args = json.loads(entry["json_text"] or "{}")
+            except json.JSONDecodeError:
+                args = {}
+            calls.append({"id": entry["id"], "name": entry["name"],
+                          "args": args})
+        usage = normalize_usage(usage_raw, "input_tokens",
+                                "output_tokens", "total_tokens")
+        return Message("assistant", "".join(text_parts),
+                       tool_calls=calls, usage=usage)
 
 
 # ---------------------------------------------------------------- Gemini
@@ -477,7 +650,8 @@ class GeminiClient:
         flush()
         return out
 
-    def chat(self, system_prompt: str, messages: list[Message], tools: list[dict]) -> Message:
+    def _build_payload(self, system_prompt: str, messages: list[Message],
+                       tools: list[dict]) -> dict:
         payload: dict = {
             "systemInstruction": {"parts": [{"text": system_prompt}]},
             "contents": self._to_api(messages),
@@ -488,9 +662,10 @@ class GeminiClient:
                  "parameters": t.get("parameters", {"type": "object", "properties": {}})}
                 for t in tools
             ]}]
-        resp = self._client.post(f"/v1beta/models/{self.model}:generateContent", json=payload)
-        resp.raise_for_status()
-        body = resp.json()
+        return payload
+
+    @staticmethod
+    def _parse_body(body: dict) -> Message:
         text, calls = "", []
         parts = body["candidates"][0]["content"].get("parts", [])
         for i, part in enumerate(parts):
@@ -503,6 +678,53 @@ class GeminiClient:
         usage = normalize_usage(body.get("usageMetadata"), "promptTokenCount",
                                 "candidatesTokenCount", "totalTokenCount")
         return Message("assistant", text, tool_calls=calls, usage=usage)
+
+    def chat(self, system_prompt: str, messages: list[Message], tools: list[dict]) -> Message:
+        payload = self._build_payload(system_prompt, messages, tools)
+        resp = self._client.post(f"/v1beta/models/{self.model}:generateContent", json=payload)
+        resp.raise_for_status()
+        return self._parse_body(resp.json())
+
+    def chat_stream(self, system_prompt: str, messages: list[Message],
+                    tools: list[dict],
+                    on_text: Callable[[str], None]) -> Message:
+        """streamGenerateContent（alt=sse）で差分を受け取る。
+
+        チャンクごとに届く parts のうち text は on_text へ逐次
+        渡し、functionCall はそのまま道具呼び出しとして集める。
+        チャンクの分割位置に依らず、全文と道具呼び出しは
+        非ストリーミング時と同じ形に組み立てる。使用量は
+        usageMetadata（最終チャンクの値）から取る。
+        """
+        payload = self._build_payload(system_prompt, messages, tools)
+        text_parts: list[str] = []
+        calls: list[dict] = []
+        usage: Usage | None = None
+        url = f"/v1beta/models/{self.model}:streamGenerateContent"
+        with self._client.stream("POST", url, params={"alt": "sse"},
+                                 json=payload) as resp:
+            resp.raise_for_status()
+            for chunk in _sse_json_events(resp.iter_lines()):
+                if chunk.get("usageMetadata"):
+                    usage = normalize_usage(
+                        chunk["usageMetadata"], "promptTokenCount",
+                        "candidatesTokenCount", "totalTokenCount")
+                candidates = chunk.get("candidates") or []
+                if not candidates:
+                    continue
+                parts = (candidates[0].get("content") or {}).get("parts", [])
+                for part in parts:
+                    if "text" in part:
+                        if part["text"]:
+                            text_parts.append(part["text"])
+                            on_text(part["text"])
+                    elif "functionCall" in part:
+                        fc = part["functionCall"]
+                        calls.append({"id": f"gemini-{len(calls)}",
+                                      "name": fc.get("name", ""),
+                                      "args": fc.get("args", {})})
+        return Message("assistant", "".join(text_parts),
+                       tool_calls=calls, usage=usage)
 
 
 # ---------------------------------------------------------------- factory

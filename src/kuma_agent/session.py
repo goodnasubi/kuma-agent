@@ -25,6 +25,7 @@ tasks.json に置く。
 from __future__ import annotations
 
 import threading
+import time
 from dataclasses import replace
 from datetime import datetime
 from pathlib import Path
@@ -58,7 +59,14 @@ from .google_calendar import (
     summarize_calendar_result,
 )
 from .jobs import JobBoard
-from .llm import Attachment, ChatModel, GeminiClient, Message, quoted_content
+from .llm import (
+    Attachment,
+    ChatModel,
+    GeminiClient,
+    Message,
+    quoted_content,
+    stream_chat,
+)
 from .mcp_client import McpManager, get_shared_manager, resolve_config_dir
 from .memory import (
     DEFAULT_SESSION_ID,
@@ -228,6 +236,45 @@ _NEXT_ACTION_GUIDE = (
     "が要るときは付けないでください。"
 )
 
+# 「次のアクション」のマーカーの開始文字列。マーカーは応答の末尾に
+# 付くため、逐次表示では開始文字列以降を画面へ流さずに保持する
+_NEXT_ACTION_PREFIX = "[[next:"
+
+
+class _NextActionGate:
+    """逐次表示の差分から「次のアクション」のマーカーを漏らさない門。
+
+    差分を順に feed すると、画面へ流してよい部分だけを返す。
+    マーカーの開始文字列（[[next:）が現れたら、そこから先は
+    すべて保持する（マーカーの本文は提案として別に扱われるため、
+    画面の本文には出さない）。開始文字列の途中までしか届いて
+    いない末尾（例: 差分の切れ目が「[[ne」の場合）も、次の差分で
+    マーカーに化ける可能性があるため保持する。保持した分は
+    最終応答（完成した Message）には含まれない前提で、ターン
+    終了時に破棄される（最終的な本文は完成した応答で確定する）。
+    """
+
+    def __init__(self) -> None:
+        self._held = ""
+
+    def feed(self, delta: str) -> str:
+        buf = self._held + delta
+        idx = buf.find(_NEXT_ACTION_PREFIX)
+        if idx >= 0:
+            self._held = buf[idx:]
+            return buf[:idx]
+        hold = 0
+        for k in range(min(len(buf), len(_NEXT_ACTION_PREFIX) - 1), 0, -1):
+            if buf.endswith(_NEXT_ACTION_PREFIX[:k]):
+                hold = k
+                break
+        if hold:
+            self._held = buf[len(buf) - hold:]
+            return buf[:len(buf) - hold]
+        self._held = ""
+        return buf
+
+
 # 要約役に渡す専用プロンプト（人格プロンプトとは分ける）
 _SUMMARY_SYSTEM = (
     "あなたは会話の要約者です。渡された会話の記録を、後から文脈を"
@@ -279,6 +326,20 @@ class Session:
         # しているか」を文字列で通知し、終わったら空文字列を通知する。
         # UI はこれを受けて表示を切り替える。属性として差し替えも可。
         self.on_status = on_status
+        # 応答本文の逐次表示のコールバック。最終応答のテキスト差分を
+        # 受け取り、UI が吹き出しを伸ばすために使う（on_status と
+        # 同じ差し込み式で、UI が属性として差し込む）。道具呼び出しを
+        # 含む周のテキストは流さず、最終周だけを流す（say の道具
+        # ループと _call_model が担う）。未設定なら逐次表示はしない。
+        self.on_token: Callable[[str], None] | None = None
+        # 直近のターンの所要時間の計測（ミリ秒）。first_token は
+        # モデルから最初のテキスト差分が届くまで、display は画面向け
+        # に最初の差分を流すまで。ストリーミングでない頭脳や道具だけ
+        # のターンでは None が残る。last_turn_timing として公開する
+        self._turn_started_at: float | None = None
+        self._first_token_at: float | None = None
+        self._first_display_at: float | None = None
+        self.last_turn_timing: dict = {}
         # UI 側の承認者: 承認対象の道具（run_shell と MCP 道具）を
         # 実行する前に（道具名, 引数）で呼ばれ、True のときだけ実行
         # する。UI（Web / CLI / TUI）が属性として差し込む。承認が
@@ -906,6 +967,9 @@ class Session:
         quote は引用返信の引用元の本文で、発話と一緒に記録する。
         """
         atts = list(attachments or [])
+        self._turn_started_at = time.perf_counter()
+        self._first_token_at = None
+        self._first_display_at = None
         quote_text = quote if quote and quote.strip() else None
         # 音声添付は、頭脳へ渡す前に必要なら文字起こししておく
         # （履歴と記録の両方に文章が流れるよう、この合流点で行う）
@@ -933,7 +997,8 @@ class Session:
                           f"\n\n# 現在日時\n{current_time_text()}")
                 if related_section:
                     prompt += f"\n\n{related_section}"
-                reply = self._call_model(prompt, self.history, self.tools.schemas())
+                reply = self._call_model(prompt, self.history,
+                                         self.tools.schemas(), stream=True)
                 self.history.append(reply)
                 if not reply.tool_calls:
                     # 「次のアクション」のマーカーは本文・記録・履歴の
@@ -980,7 +1045,48 @@ class Session:
                     self.history.append(Message("tool", result, tool_call_id=call.get("id"), tool_name=call["name"]))
             return "（道具の呼び出しが上限に達しました）"
         finally:
+            self._record_turn_timing()
             self._notify("")  # 応答が終わったら作業中表示を消す
+
+    def _record_turn_timing(self) -> None:
+        """直近のターンの所要時間を last_turn_timing へ残す（段0の計測）。
+
+        first_token_ms はモデルから最初のテキスト差分が届くまで、
+        first_display_ms は画面向けに最初の差分を流すまで、
+        total_ms はターン全体。測れなかった項目は None のままに
+        する（推測で埋めない）。
+        """
+        started = self._turn_started_at
+        if started is None:
+            return
+
+        def elapsed(at: float | None) -> int | None:
+            return None if at is None else round((at - started) * 1000)
+
+        self.last_turn_timing = {
+            "first_token_ms": elapsed(self._first_token_at),
+            "first_display_ms": elapsed(self._first_display_at),
+            "total_ms": round((time.perf_counter() - started) * 1000),
+        }
+
+    def _emit_token(self, delta: str) -> None:
+        """画面向けのテキスト差分を on_token へ流す。
+
+        表示側の失敗で対話自体を落とさないよう、コールバックの
+        例外はここで握りつぶす（_notify と同じ流儀）。最初の差分を
+        流した時刻は計測（_record_turn_timing）用に残す。
+        """
+        if not delta:
+            return
+        if self._first_display_at is None:
+            self._first_display_at = time.perf_counter()
+        callback = self.on_token
+        if callback is None:
+            return
+        try:
+            callback(delta)
+        except Exception:
+            pass
 
     def _transcribe_audio_attachments(self, atts: list[Attachment]) -> None:
         """音声添付を、頭脳へ渡す前に Gemini で文字起こしする。
@@ -1157,7 +1263,7 @@ class Session:
         return annotated
 
     def _call_model(self, system_prompt: str, messages: list[Message],
-                    tools: list[dict]) -> Message:
+                    tools: list[dict], stream: bool = False) -> Message:
         """モデルを 1 回呼び、使用量を記録してから応答を返す。
 
         使用量の記録（usage.record_usage）はこのユーザーへの帰属で、
@@ -1175,6 +1281,14 @@ class Session:
         記録して会話を終える。要約などの道具なし経路でも、打ち
         切られた会話をそれ以上進めないための受け皿）。
         実行中のモデル呼び出しそのものは止められない。
+
+        stream=True（say の道具ループから）のときは、モデルの
+        テキスト差分を受け取りながら呼ぶ。差分はその周が道具
+        呼び出しを含むかどうか分かるまで集めておき、道具呼び出し
+        の無い周（＝最終応答）だけを、マーカー漏れを防ぐ門
+        （_NextActionGate）を通して on_token へ流す。道具呼び出し
+        を含む周の前置き文を本応答のように見せないためである。
+        要約などの道具なし経路は stream=False で従来どおり呼ぶ。
         """
         if self._cancelled():
             return Message("assistant", CANCELLED_REPLY)
@@ -1182,9 +1296,26 @@ class Session:
             record_cli_launch(self.cfg.user_data_dir, self.session_id,
                               self.mode, self.cfg.provider,
                               _model_name(self.model))
-        reply = self.model.chat(
-            system_prompt, self._with_reaction_notes(messages), tools)
+        noted = self._with_reaction_notes(messages)
+        if not stream:
+            reply = self.model.chat(system_prompt, noted, tools)
+            record_usage(self.cfg.user_data_dir, self.cfg.provider,
+                         _model_name(self.model),
+                         getattr(reply, "usage", None), self.session_id)
+            return reply
+        deltas: list[str] = []
+
+        def collect(delta: str) -> None:
+            if delta and self._first_token_at is None:
+                self._first_token_at = time.perf_counter()
+            deltas.append(delta)
+
+        reply = stream_chat(self.model, system_prompt, noted, tools, collect)
         record_usage(self.cfg.user_data_dir, self.cfg.provider,
                      _model_name(self.model),
                      getattr(reply, "usage", None), self.session_id)
+        if not reply.tool_calls and deltas:
+            gate = _NextActionGate()
+            for delta in deltas:
+                self._emit_token(gate.feed(delta))
         return reply

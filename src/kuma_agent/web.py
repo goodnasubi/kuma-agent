@@ -1070,7 +1070,9 @@ function addMsg(role, text, quote = null, quoteSource = null,
     speakBtn.type = 'button';
     speakBtn.className = 'speak-btn';
     setIcon(speakBtn, 'speaker', '読み上げ');
-    speakBtn.addEventListener('click', () => toggleSpeak(speakBtn, text));
+    // 逐次表示で後から本文が伸びる発話は、押した時点の本文を読む
+    speakBtn.addEventListener('click', () =>
+      toggleSpeak(speakBtn, div._speakText !== undefined ? div._speakText : text));
     actions.appendChild(speakBtn);
   }
   div.appendChild(actions);
@@ -1254,33 +1256,115 @@ async function toggleReaction(rid, emoji, box) {
   } catch (e) { /* 付け外しに失敗したら表示はそのままにする */ }
 }
 
+// 発話の本文を差し替える（逐次表示で吹き出しを伸ばすために使う）。
+// 読み上げ用の本文（_speakText）も合わせて更新する
+function setMsgText(div, text) {
+  const body = div.querySelector('.bodyText');
+  if (body) body.textContent = text;
+  div._speakText = text;
+  log.scrollTop = log.scrollHeight;
+}
+
+// ストリーミング経路（/api/chat/stream）へ送り、差分で吹き出しを
+// 伸ばしながら完了 payload を受け取る。SSE のイベントは
+// token（テキスト差分）→ done（従来と同じ payload）の順で届く。
+// 失敗・切断・error イベントのときは例外にして、呼び出し側が
+// 従来経路へフォールバックできるようにする
+async function fetchChatStream(body, replyDiv) {
+  const res = await fetch('/api/chat/stream', {
+    method: 'POST',
+    headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify(body),
+  });
+  if (!res.ok || !res.body || !res.body.getReader) {
+    throw new Error('stream unavailable');
+  }
+  const reader = res.body.getReader();
+  const decoder = new TextDecoder();
+  let buf = '';
+  let shown = '';
+  let doneData = null;
+  let errorMsg = null;
+  const handleEvent = (raw) => {
+    let event = 'message';
+    let dataText = '';
+    for (const line of raw.split('\\n')) {
+      if (line.startsWith('event:')) event = line.slice(6).trim();
+      else if (line.startsWith('data:')) dataText += line.slice(5).trim();
+    }
+    if (!dataText) return;
+    const parsed = JSON.parse(dataText);
+    if (event === 'token') {
+      shown += parsed.text || '';
+      setMsgText(replyDiv, shown);
+    } else if (event === 'done') {
+      doneData = parsed;
+    } else if (event === 'error') {
+      errorMsg = parsed.error || 'error';
+    }
+  };
+  for (;;) {
+    const {value, done} = await reader.read();
+    if (done) break;
+    buf += decoder.decode(value, {stream: true});
+    let idx;
+    while ((idx = buf.indexOf('\\n\\n')) >= 0) {
+      handleEvent(buf.slice(0, idx));
+      buf = buf.slice(idx + 2);
+    }
+  }
+  if (buf.trim()) handleEvent(buf);
+  if (errorMsg) throw new Error(errorMsg);
+  if (!doneData) throw new Error('stream ended without done');
+  return doneData;
+}
+
+// チャット送信の共通処理: まずストリーミング経路で送り、失敗
+// したら従来経路（/api/chat）で全文を取り直す。吹き出しは最初に
+// 空で出し、差分で伸ばし、最後は完了 payload の本文で確定させる
+async function sendChatTurn(body, userDiv) {
+  const replyDiv = addMsg('assistant', '');
+  let data = null;
+  try {
+    data = await fetchChatStream(body, replyDiv);
+  } catch (e) {
+    data = null;  // 従来経路へフォールバックする
+  }
+  if (!data) {
+    const res = await fetch('/api/chat', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify(body),
+    });
+    data = await res.json();
+    if (data.reply === undefined && data.error) {
+      setMsgText(replyDiv, 'エラー: ' + data.error);
+      return;
+    }
+  }
+  setMsgText(replyDiv, data.reply || '');
+  if (data.user_rid !== undefined && data.user_rid !== null) {
+    attachReactions(userDiv, data.user_rid, []);
+  }
+  if (data.rid !== undefined && data.rid !== null) {
+    attachReactions(replyDiv, data.rid, []);
+    if (data.proposal) {
+      renderProposalChip(replyDiv, data.rid, data.proposal);
+    }
+  }
+}
+
 // リアクション経由の実行指示を、通常の送信と同じ見た目・流れで
-// /api/chat へ送る（利用者発話として表示する）
+// 送る（利用者発話として表示する）
 async function sendInstructionMessage(text) {
   const userDiv = addMsg('user', text);
   send.disabled = true;
   showStatus('考え中');
   const poller = setInterval(pollStatus, 400);
   try {
-    const res = await fetch('/api/chat', {
-      method: 'POST',
-      headers: {'Content-Type': 'application/json'},
-      body: JSON.stringify({message: text,
-                            session: currentSession,
-                            tenant: currentTenant, user: currentUser}),
-    });
-    const data = await res.json();
-    const replyDiv = addMsg('assistant',
-      data.reply || ('エラー: ' + (data.error || res.status)));
-    if (data.user_rid !== undefined && data.user_rid !== null) {
-      attachReactions(userDiv, data.user_rid, []);
-    }
-    if (data.rid !== undefined && data.rid !== null) {
-      attachReactions(replyDiv, data.rid, []);
-      if (data.proposal) {
-        renderProposalChip(replyDiv, data.rid, data.proposal);
-      }
-    }
+    await sendChatTurn({message: text,
+                        session: currentSession,
+                        tenant: currentTenant, user: currentUser}, userDiv);
   } catch (e) {
     addMsg('assistant', '通信に失敗しました');
   } finally {
@@ -3335,25 +3419,9 @@ form.addEventListener('submit', async (ev) => {
   const poller = setInterval(pollStatus, 400);
   try {
     const attachments = await Promise.all(files.map(readAttachment));
-    const res = await fetch('/api/chat', {
-      method: 'POST',
-      headers: {'Content-Type': 'application/json'},
-      body: JSON.stringify({message: text, attachments, quote,
-                            session: currentSession, tenant: currentTenant,
-                            user: currentUser}),
-    });
-    const data = await res.json();
-    const replyDiv = addMsg('assistant',
-      data.reply || ('エラー: ' + (data.error || res.status)));
-    if (data.user_rid !== undefined && data.user_rid !== null) {
-      attachReactions(userDiv, data.user_rid, []);
-    }
-    if (data.rid !== undefined && data.rid !== null) {
-      attachReactions(replyDiv, data.rid, []);
-      if (data.proposal) {
-        renderProposalChip(replyDiv, data.rid, data.proposal);
-      }
-    }
+    await sendChatTurn({message: text, attachments, quote,
+                        session: currentSession, tenant: currentTenant,
+                        user: currentUser}, userDiv);
   } catch (e) {
     addMsg('assistant', '通信に失敗しました');
   } finally {
@@ -5172,7 +5240,7 @@ def make_handler(tenants: TenantStore, page: str, auth: AuthGate,
             if path == "/api/avatar/act":
                 self._act_avatar()
                 return
-            if path != "/api/chat":
+            if path not in ("/api/chat", "/api/chat/stream"):
                 self._send_json(404, {"error": "not found"})
                 return
             try:
@@ -5194,7 +5262,10 @@ def make_handler(tenants: TenantStore, page: str, auth: AuthGate,
             if pair is None:
                 return
             session = tenants.store(*pair).get(data.get("session"))
-            self._chat(session, message, attachments, quote)
+            if path == "/api/chat/stream":
+                self._chat_stream(session, message, attachments, quote)
+            else:
+                self._chat(session, message, attachments, quote)
 
         def _get_profile(self, query: dict) -> None:
             """人格・記憶ファイルの本文を返す。
@@ -5625,16 +5696,15 @@ def make_handler(tenants: TenantStore, page: str, auth: AuthGate,
             self._send_json(200, {"tenant": name, "deleted": True,
                                   "backup": backup_path.name})
 
-        def _chat(self, session: Session, message: str,
-                  attachments: list[Attachment], quote: str | None) -> None:
-            try:
-                with lock:  # Session はスレッド安全ではないので直列化する
-                    reply = session.say(message, attachments, quote=quote)
-            except Exception as exc:  # モデル側の失敗を画面に返す
-                self._send_json(500, {"error": f"応答の生成に失敗しました: {exc}"})
-                return
-            # 送った直後の発話にもリアクションを付けられるよう、
-            # 記録での位置（rid）を一緒に返す
+        def _chat_payload(self, session: Session, reply: str) -> dict:
+            """チャットの応答 payload（reply＋rid＋proposal）を組み立てる。
+
+            送った直後の発話にもリアクションを付けられるよう、
+            記録での位置（rid）を一緒に返す。返事に「次のアクション」
+            の提案が付いていたら、画面がその場で提案チップを出せる
+            よう一緒に返す。通常経路（_chat）とストリーミング経路
+            （_chat_stream の完了イベント）で同じ形を使う。
+            """
             payload: dict = {"reply": reply}
             for m in reversed(session.history):
                 if "rid" not in payload and m.role == "assistant" \
@@ -5646,13 +5716,66 @@ def make_handler(tenants: TenantStore, page: str, auth: AuthGate,
                 if "rid" in payload and "user_rid" in payload:
                     break
             if "rid" in payload:
-                # 返事に「次のアクション」の提案が付いていたら、
-                # 画面がその場で提案チップを出せるよう一緒に返す
                 proposal = session.memory.load_proposals().get(
                     payload["rid"])
                 if proposal is not None:
                     payload["proposal"] = proposal
-            self._send_json(200, payload)
+            return payload
+
+        def _chat(self, session: Session, message: str,
+                  attachments: list[Attachment], quote: str | None) -> None:
+            try:
+                with lock:  # Session はスレッド安全ではないので直列化する
+                    reply = session.say(message, attachments, quote=quote)
+            except Exception as exc:  # モデル側の失敗を画面に返す
+                self._send_json(500, {"error": f"応答の生成に失敗しました: {exc}"})
+                return
+            self._send_json(200, self._chat_payload(session, reply))
+
+        def _chat_stream(self, session: Session, message: str,
+                         attachments: list[Attachment],
+                         quote: str | None) -> None:
+            """チャットのストリーミング経路（POST /api/chat/stream）。
+
+            応答は SSE（text/event-stream）で、最終応答のテキスト
+            差分を token イベントとして逐次送り、完了時に _chat と
+            同じ payload を done イベントで送る。生成に失敗したら
+            error イベントを送る（画面は従来経路へフォールバック
+            する）。Session はスレッド安全ではないため、通常経路と
+            同じ lock の中で say を回し、on_token を SSE への橋渡し
+            に差し込む（終わったら元の値へ戻す）。
+            """
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+            self.send_header("Cache-Control", "no-cache")
+            self.end_headers()
+
+            def send_event(event: str, obj: dict) -> bool:
+                try:
+                    body = (f"event: {event}\n"
+                            f"data: {json.dumps(obj, ensure_ascii=False)}\n\n")
+                    self.wfile.write(body.encode("utf-8"))
+                    self.wfile.flush()
+                    return True
+                except (BrokenPipeError, ConnectionResetError, OSError):
+                    return False  # 切断されたら送るのをやめる
+
+            previous_on_token = session.on_token
+            session.on_token = lambda delta: send_event("token",
+                                                        {"text": delta})
+            try:
+                with lock:  # Session はスレッド安全ではないので直列化する
+                    reply = session.say(message, attachments, quote=quote)
+            except Exception as exc:  # モデル側の失敗を画面へ知らせる
+                send_event("error",
+                           {"error": f"応答の生成に失敗しました: {exc}"})
+                return
+            finally:
+                session.on_token = previous_on_token
+            payload = self._chat_payload(session, reply)
+            if session.last_turn_timing:
+                payload["timing"] = session.last_turn_timing
+            send_event("done", payload)
 
         def _generate_ideas(self) -> None:
             """アイデアの提案を生成する（POST /api/ideas/generate）。
